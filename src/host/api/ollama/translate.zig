@@ -487,6 +487,8 @@ pub fn resolveName(candidate: []const u8, ids: []const []const u8) ?usize {
 
 pub const TagEntry = struct {
     id: []const u8,
+    /// The Model Settings alias for this model, empty when none is configured.
+    alias: []const u8 = "",
     size_bytes: u64 = 0,
     modified_ms: i64 = 0,
     family: []const u8 = "",
@@ -542,7 +544,12 @@ fn writeTagModel(w: *std.Io.Writer, e: TagEntry, resident: ?u64) !void {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(e.id, &digest, .{});
     for (digest) |b| try w.print("{x:0>2}", .{b});
-    try w.writeAll("\",\"details\":");
+    try w.writeAll("\"");
+    if (e.alias.len > 0) {
+        try w.writeAll(",\"alias\":");
+        try writeJsonString(w, e.alias);
+    }
+    try w.writeAll(",\"details\":");
     try writeDetails(w, e);
     if (resident) |r| {
         try w.print(",\"expires_at\":\"9999-01-01T00:00:00.000Z\",\"size_vram\":{d}", .{r});
@@ -1631,14 +1638,19 @@ test "ollama: resolveName exact, tag strip, basename, substring, ambiguous" {
 
 test "ollama: renderTagsJson shape" {
     const allocator = testing.allocator;
-    const entries = [_]TagEntry{.{
-        .id = "mlx-community/gemma-4-e4b-it-4bit",
-        .size_bytes = 5_200_000_000,
-        .modified_ms = 1_735_689_600_000, // 2025-01-01T00:00:00Z
-        .family = "gemma4",
-        .format = "safetensors",
-        .quant = "4bit",
-    }};
+    const entries = [_]TagEntry{
+        .{
+            .id = "mlx-community/gemma-4-e4b-it-4bit",
+            .alias = "shorty",
+            .size_bytes = 5_200_000_000,
+            .modified_ms = 1_735_689_600_000, // 2025-01-01T00:00:00Z
+            .family = "gemma4",
+            .format = "safetensors",
+            .quant = "4bit",
+        },
+        .{ .id = "ghost", .alias = "ghost" },
+        .{ .id = "plain" },
+    };
     const rendered = try renderTagsJson(allocator, &entries);
     defer allocator.free(rendered);
     var parsed = try parseTestJson(allocator, rendered);
@@ -1653,6 +1665,16 @@ test "ollama: renderTagsJson shape" {
     try testing.expectEqualStrings("gemma4", details.get("family").?.string);
     try testing.expectEqualStrings("gemma4", details.get("families").?.array.items[0].string);
     try testing.expectEqualStrings("4bit", details.get("quantization_level").?.string);
+
+    // Every configured alias rides its /api/tags row, including one whose
+    // model no registry entry names; a row with no alias keeps the old shape.
+    try testing.expectEqualStrings("shorty", m0.get("alias").?.string);
+    const m1 = parsed.value.object.get("models").?.array.items[1].object;
+    try testing.expectEqualStrings("ghost:latest", m1.get("name").?.string);
+    try testing.expectEqualStrings("ghost", m1.get("alias").?.string);
+    const m2 = parsed.value.object.get("models").?.array.items[2].object;
+    try testing.expectEqualStrings("plain:latest", m2.get("name").?.string);
+    try testing.expect(m2.get("alias") == null);
 }
 
 test "ollama: renderShowJson capabilities and model_info" {
