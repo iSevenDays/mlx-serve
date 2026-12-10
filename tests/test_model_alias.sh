@@ -61,6 +61,8 @@ srv_wait_health "http://127.0.0.1:$PORT" 120 0.5 "$SRV" && UP=1
 URL="http://127.0.0.1:$PORT"
 
 row() { curl -s "$URL/v1/models" | python3 -c "import json,sys; r=[m for m in json.load(sys.stdin)['data'] if m['id']==sys.argv[1]]; print(json.dumps(r[0]) if r else '')" "$1"; }
+rowv() { curl -s "$URL/v1/models?verbose=1" | python3 -c "import json,sys; r=[m for m in json.load(sys.stdin)['data'] if m['id']==sys.argv[1]]; print(json.dumps(r[0]) if r else '')" "$1"; }
+tagrow() { curl -s "$URL/api/tags" | python3 -c "import json,sys; r=[m for m in json.load(sys.stdin)['models'] if m['name'].startswith(sys.argv[1])]; print(json.dumps(r[0]) if r else '')" "$1"; }
 field() { python3 -c "import json,sys; d=json.loads(sys.argv[1] or 'null'); print((d or {}).get(sys.argv[2], ''))" "$1" "$2"; }
 
 echo "[1] /v1/models: the row keeps its id and carries the alias"
@@ -117,6 +119,30 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/show" -H 'Content-Type: 
 check "the new alias resolves ($CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/show" -H 'Content-Type: application/json' -d "{\"model\":\"$ALIAS\"}")
 check "the old alias no longer does ($CODE)" "$([ "$CODE" = "404" ] && echo 1 || echo 0)"
+
+echo "[7] static alias disclosure without a load (absent model, tags, both listings)"
+cat >"$FAKE_HOME/.mlx-serve/model-settings.json" <<JSON
+{ "$MODELS_ROOT/t/main/": { "alias": "renamed" }, "/nowhere/else": { "alias": "ghost" } }
+JSON
+sleep 1.5
+GHOST="$(row "ghost")"
+check "a configured alias whose model is absent is still listed" "$([ -n "$GHOST" ] && echo 1 || echo 0)"
+check "the alias-only row carries the alias" "$([ "$(field "$GHOST" alias)" = "ghost" ] && echo 1 || echo 0)"
+check "the alias-only row was never loaded" "$([ "$(field "$GHOST" loaded)" = "False" ] && echo 1 || echo 0)"
+check "the alias-only row has no window without config" "$([ -z "$(field "$GHOST" context_length)" ] && echo 1 || echo 0)"
+check "plain /v1/models keeps the listed model's alias" "$([ "$(field "$(row "$ID")" alias)" = "renamed" ] && echo 1 || echo 0)"
+check "verbose /v1/models carries the same alias" "$([ "$(field "$(rowv "$ID")" alias)" = "renamed" ] && echo 1 || echo 0)"
+ALIASROW="$(row "renamed")"
+check "the listed model's alias is also advertised as its own id" "$([ "$(field "$ALIASROW" id)" = "renamed" ] && echo 1 || echo 0)"
+check "that alias row is unloaded and load-free" "$([ "$(field "$ALIASROW" loaded)" = "False" ] && [ "$(field "$ALIASROW" state)" = "unloaded" ] && echo 1 || echo 0)"
+check "the alias row carries the alias field" "$([ "$(field "$ALIASROW" alias)" = "renamed" ] && echo 1 || echo 0)"
+check "the raw-id row keeps its raw id" "$([ "$(field "$(row "$ID")" id)" = "$ID" ] && echo 1 || echo 0)"
+GTAG="$(tagrow "ghost")"
+check "/api/tags lists the alias-only row with its alias" "$([ "$(field "$GTAG" alias)" = "ghost" ] && echo 1 || echo 0)"
+TAG="$(tagrow "$ID")"
+check "/api/tags keeps the listed model's alias" "$([ "$(field "$TAG" alias)" = "renamed" ] && echo 1 || echo 0)"
+ATAG="$(tagrow "renamed")"
+check "/api/tags lists the alias id beside the raw id" "$([ "$(field "$ATAG" alias)" = "renamed" ] && echo 1 || echo 0)"
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"

@@ -75,6 +75,17 @@ pub const Override = struct {
 /// real path the registry resolved then ("" when it could not), so a lookup does no I/O.
 pub const ModelPath = struct { path: []const u8, real: []const u8 = "" };
 
+/// One configured alias and the model path it names. `deinit` frees both.
+pub const AliasEntry = struct {
+    alias: []u8,
+    path: []u8,
+
+    pub fn deinit(self: *AliasEntry, alloc: std.mem.Allocator) void {
+        alloc.free(self.alias);
+        alloc.free(self.path);
+    }
+};
+
 pub const Settings = struct {
     parsed: ?std.json.Parsed(std.json.Value) = null,
 
@@ -137,6 +148,36 @@ pub const Settings = struct {
     }
 
     pub const Duplicate = struct { alias: []const u8, a: []const u8, b: []const u8 };
+
+    /// Every configured alias and the path it names, sorted by alias then
+    /// path so an unchanged file renders byte-stable listings. Owned by `alloc`.
+    pub fn aliasEntries(self: *const Settings, alloc: std.mem.Allocator) ![]AliasEntry {
+        const root = self.rootObject() orelse return try alloc.alloc(AliasEntry, 0);
+        var list = std.ArrayList(AliasEntry).empty;
+        errdefer {
+            for (list.items) |*e| e.deinit(alloc);
+            list.deinit(alloc);
+        }
+        var it = root.iterator();
+        while (it.next()) |kv| {
+            const a = aliasOf(kv.value_ptr.*) orelse continue;
+            try list.append(alloc, .{
+                .alias = try alloc.dupe(u8, a),
+                .path = try alloc.dupe(u8, trimSlash(kv.key_ptr.*)),
+            });
+        }
+        const Cmp = struct {
+            fn lt(_: void, a: AliasEntry, b: AliasEntry) bool {
+                return switch (std.mem.order(u8, a.alias, b.alias)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => std.mem.order(u8, a.path, b.path) == .lt,
+                };
+            }
+        };
+        std.sort.pdq(AliasEntry, list.items, {}, Cmp.lt);
+        return list.toOwnedSlice(alloc);
+    }
 
     /// The first alias that two model paths both claim, if any.
     pub fn duplicateAlias(self: *const Settings) ?Duplicate {
@@ -329,6 +370,15 @@ pub const Cache = struct {
         defer self.mutex.unlock(io);
         self.refresh(io);
         return self.settings.ctxSize(self.settings.keyOf(model));
+    }
+
+    /// Every configured alias, whether or not its model is registered. Owned
+    /// by `alloc`; the caller frees both fields of every entry.
+    pub fn configuredAliases(self: *Cache, io: std.Io, alloc: std.mem.Allocator) ![]AliasEntry {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return self.settings.aliasEntries(alloc);
     }
 
     /// The generation rules of `model`'s entry; null reads the whole file as one
@@ -789,4 +839,25 @@ test "model_settings: an alias two models claim is named with both paths" {
     );
     defer one.deinit();
     try std.testing.expect(one.duplicateAlias() == null);
+}
+
+test "model_settings: every configured alias is listed, sorted, with its model path" {
+    const t = std.testing.allocator;
+    var s = try parse(t,
+        \\{"/m/z/": {"alias": "q"}, "/m/b": {"alias": "ghost"}, "/m/k": {"alias": "a"},
+        \\ "/m/none": {"ctx_size": 8}, "/m/bad": {"alias": ""}, "/m/bad2": {"alias": "mlx-serve"}}
+    );
+    defer s.deinit();
+    const entries = try s.aliasEntries(t);
+    defer {
+        for (entries) |*e| e.deinit(t);
+        t.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqualStrings("a", entries[0].alias);
+    try std.testing.expectEqualStrings("/m/k", entries[0].path);
+    try std.testing.expectEqualStrings("ghost", entries[1].alias);
+    try std.testing.expectEqualStrings("/m/b", entries[1].path);
+    try std.testing.expectEqualStrings("q", entries[2].alias);
+    try std.testing.expectEqualStrings("/m/z", entries[2].path);
 }

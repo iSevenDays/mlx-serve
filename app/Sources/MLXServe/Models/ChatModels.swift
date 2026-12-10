@@ -548,6 +548,11 @@ struct ModelInfo {
     /// Model Settings engine picker's choices. Empty on older servers.
     var engines: [String] = []
 
+    /// The Model Settings alias the server discloses for this row (`alias`).
+    /// nil when the row names no configured alias; an alias-only disclosure
+    /// row carries its alias as both `id` and `alias`.
+    var alias: String? = nil
+
     /// Whether this LAN-mirrored entry serves `capability` — the tray
     /// empty-state and the "On Your Network" pickers count through this, not
     /// raw `capabilities`. Empty capabilities on a LAN entry means a peer
