@@ -286,7 +286,8 @@ class APIClient {
             provider: first["provider"] as? String,
             agentBudget: AgentBudget.parse(first["agent_budget"]),
             modality: first["modality"] as? String,
-            engines: first["engines"] as? [String] ?? []
+            engines: first["engines"] as? [String] ?? [],
+            alias: first["alias"] as? String
         )
     }
 

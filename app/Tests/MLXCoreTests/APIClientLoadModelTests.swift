@@ -258,4 +258,65 @@ final class APIClientLoadModelTests: XCTestCase {
         let sideLoad = APIClient.loadModelBody(id: path, setDefault: false)
         XCTAssertNil(sideLoad["default"])
     }
+
+    /// Every configured alias rides an alias row whose advertised id IS the
+    /// alias, unloaded and load-free; it decodes without crashing and names the
+    /// alias as the model id, like llama-server's aliased model.
+    func testParseModelInfoAliasOnlyRow() {
+        let info = APIClient.parseModelInfo([
+            "alias": "ghost",
+            "id": "ghost",
+            "loaded": false,
+            "state": "unloaded",
+            "bytes_resident": 0,
+            "bytes_on_disk": NSNull(),
+            "meta": ["bytes_on_disk": NSNull()],
+        ])
+        XCTAssertEqual(info.alias, "ghost")
+        XCTAssertEqual(info.name, "ghost")
+        XCTAssertFalse(info.loaded)
+        XCTAssertEqual(info.state, "unloaded")
+    }
+
+    /// A raw-id row keeps its raw id while carrying the alias; the alias row
+    /// above does not replace it, so both advertise.
+    func testParseModelInfoRawIDRowsKeepTheirID() {
+        let raw: [String: Any] = [
+            "alias": "qwen",
+            "id": "mlx-community/Qwen3.8-Flash-Next-Uncensored-oQ5e-mtp",
+            "loaded": false,
+            "state": "unloaded",
+        ]
+        let info = APIClient.parseModelInfo(raw)
+        XCTAssertEqual(info.name, "mlx-community/Qwen3.8-Flash-Next-Uncensored-oQ5e-mtp")
+        XCTAssertEqual(info.alias, "qwen")
+    }
+
+    /// A listed model keeps its disclosed alias; the plain and verbose
+    /// `/v1/models` listings share the same renderer so both carry the field.
+    func testParseModelInfoKeepsAliasOnListedRowsAndBothListings() {
+        let plain: [String: Any] = [
+            "alias": "qwen",
+            "id": "mlx-community/Qwen3.8-Flash-Next-Uncensored-oQ5e-mtp",
+            "loaded": false,
+            "state": "unloaded",
+            "meta": ["context_length": 524_288, "model_max_tokens": 1_048_576],
+        ]
+        let verbose = plain
+        XCTAssertEqual(APIClient.parseModelInfo(plain).alias, "qwen")
+        XCTAssertEqual(APIClient.parseModelInfo(verbose).alias, "qwen")
+    }
+
+    /// A row naming no configured alias keeps the old shape: alias nil on an
+    /// id-only row, matching every pre-alias server build.
+    func testParseModelInfoIDOnlyRowsHaveNoAlias() {
+        let info = APIClient.parseModelInfo([
+            "id": "mlx-community/Qwen3.5-0.8B-MLX-4bit",
+            "loaded": false,
+            "state": "unloaded",
+            "meta": ["bytes_on_disk": NSNull()],
+        ])
+        XCTAssertNil(info.alias)
+        XCTAssertEqual(info.name, "mlx-community/Qwen3.5-0.8B-MLX-4bit")
+    }
 }

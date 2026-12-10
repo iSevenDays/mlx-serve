@@ -188,6 +188,22 @@ fn writeContext(allocator: std.mem.Allocator, r: ?served_context.ServedContext) 
     };
 }
 
+/// A load-free row whose advertised id IS the configured alias, the shape
+/// llama-server gives an aliased model. The window comes from the
+/// model-settings pin or config.json peeks, never a load. `unloaded` marks it
+/// as loadable so a gateway can disclose the alias without one.
+fn renderAliasOnlyRow(allocator: std.mem.Allocator, alias: []const u8, window: u32, native: u32) ![]u8 {
+    const esc = try jsonEscape(allocator, alias);
+    defer allocator.free(esc);
+    if (window > 0) return std.fmt.allocPrint(allocator,
+        \\{{"alias":{s},"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"unloaded","bytes_resident":0,"bytes_on_disk":null,"context_length":{d},"max_model_len":{d},"meta":{{"context_length":{d},"model_max_tokens":{d},"bytes_on_disk":null}}}}
+    , .{ esc, esc, window, window, window, native });
+    return std.fmt.allocPrint(allocator,
+        \\{{"alias":{s},"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"unloaded","bytes_resident":0,"bytes_on_disk":null,"meta":{{"bytes_on_disk":null}}}}
+    , .{ esc, esc });
+}
+
+
 /// pulls full capabilities/dimensions off the resident config/chat_config;
 /// for non-ready entries renders a lightweight stub with state +
 /// bytes_on_disk only. Returns an allocator-owned string; caller frees.
@@ -572,6 +588,29 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
             defer allocator.free(json);
             try appendAliasedRow(allocator, &entries_buf, json, request_model.g_model_aliases.aliasForPath(io, .{ .path = entry.path, .real = entry.real_path }, &alias_buf));
             try appendLoraAliasRows(allocator, &entries_buf, entry, io);
+        }
+    }
+
+    // A configured alias whose model is not registered still rides the list so
+    // a client can see the alias was set without loading anything; the gateway
+    // can then withdraw it honestly. Registered aliases already ride their rows.
+    const configured = try request_model.g_model_aliases.configuredAliases(io, allocator);
+    defer {
+        for (configured) |*e| e.deinit(allocator);
+        allocator.free(configured);
+    }
+    // Every configured alias rides an alias row whose id IS the alias, beside
+    // its raw-id rows; a gateway matches the alias id without loading the model.
+    if (!lan_filtered) {
+        for (configured) |e| {
+            const sm = stubMeta(io, allocator, e.path);
+            const native: u32 = if (sm.found) sm.max_position_embeddings else 0;
+            const pin = request_model.g_model_aliases.ctxSizeFor(io, .{ .path = e.path });
+            const window = if (pin > 0) pin else native;
+            if (entries_buf.items.len > 0) try entries_buf.append(allocator, ',');
+            const row = try renderAliasOnlyRow(allocator, e.alias, window, native);
+            defer allocator.free(row);
+            try entries_buf.appendSlice(allocator, row);
         }
     }
 
@@ -1521,6 +1560,28 @@ test "the /v1/models render reads no pack under the registry lock; a row the off
     const lp = try std.json.parseFromSlice(std.json.Value, a, late_json, .{});
     defer lp.deinit();
     try testing.expect(lp.value.object.get("agent_budget") == null);
+}
+
+test "alias row: alias is the advertised id, unloaded, with the pin or native window" {
+    const a = std.testing.allocator;
+    const row = try renderAliasOnlyRow(a, "qwen", 262144, 1048576);
+    defer a.free(row);
+    const p = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("qwen", p.value.object.get("alias").?.string);
+    try testing.expectEqualStrings("qwen", p.value.object.get("id").?.string);
+    try testing.expectEqualStrings("unloaded", p.value.object.get("state").?.string);
+    try testing.expectEqual(false, p.value.object.get("loaded").?.bool);
+    try testing.expectEqual(@as(i64, 262144), p.value.object.get("context_length").?.integer);
+    try testing.expectEqual(@as(i64, 262144), p.value.object.get("max_model_len").?.integer);
+    try testing.expectEqual(@as(i64, 1048576), p.value.object.get("meta").?.object.get("model_max_tokens").?.integer);
+
+    const no_window = try renderAliasOnlyRow(a, "ghost", 0, 0);
+    defer a.free(no_window);
+    const q = try std.json.parseFromSlice(std.json.Value, a, no_window, .{});
+    defer q.deinit();
+    try testing.expectEqualStrings("ghost", q.value.object.get("alias").?.string);
+    try testing.expect(q.value.object.get("context_length") == null);
 }
 
 test "readyCapsJson: embeddings capability — encoders alone, decoders beside chat" {
