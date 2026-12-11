@@ -25,18 +25,24 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o, engines: ["mlx"]), [], "a stored value on a model the engine cannot take is not in effect")
         XCTAssertEqual(badges(o).map(\.text), ["ANE"], "with no server row the stored choice shows")
         o.engineChoice = "llama"
-        XCTAssertEqual(badges(o, engines: ["llama", "ds4"]).map(\.text), ["llama.cpp"])
+        XCTAssertEqual(badges(o, engines: ["llama"]).map(\.text), ["llama.cpp"])
         o.engineChoice = nil
         XCTAssertEqual(badges(o, engines: ["mlx", "ane"]), [])
     }
 
-    func testInt8PrefillIsLossyAndOnlyOnPrismPacks() {
+    func testInt8PrefillIsLossyAndOnlyWhereTheEngineHasTheRoute() {
         var o = ModelOverride()
         o.int8Prefill = true
         let b = badges(o, type: "prism_hadamard_qwen35")
         XCTAssertEqual(b.map(\.text), ["Int8"])
         XCTAssertTrue(b[0].lossy)
+        XCTAssertEqual(badges(o, type: "qwen3_5"), [], "a dense Qwen3.5/3.8 trunk takes it by default")
+        XCTAssertEqual(badges(o, type: "qwen3_5_moe"), [])
         XCTAssertEqual(badges(o, type: "qwen3"), [])
+        o.int8Prefill = false
+        XCTAssertEqual(badges(o, type: "qwen3_5_text").map(\.text), ["Int8 off"])
+        XCTAssertFalse(badges(o, type: "qwen3_5")[0].lossy)
+        XCTAssertEqual(badges(o, type: "prism_hadamard_qwen35"), [])
     }
 
     func testKvCacheAndContextShareOneBadge() {

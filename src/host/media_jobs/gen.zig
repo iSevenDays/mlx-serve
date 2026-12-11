@@ -547,6 +547,11 @@ pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, w
     return sendBytes(conn, allocator, "audio/wav", wav);
 }
 
+/// `response_format: "pcm"`: a WAV's samples (its `data` chunk) with no header, as `audio/pcm`.
+pub fn sendPcm(allocator: std.mem.Allocator, conn: *Conn, samples: []const u8) !void {
+    return sendBytes(conn, allocator, "audio/pcm", samples);
+}
+
 /// A result given as JSON members (`"frames":…`): the body `{"created":0,…}`, or the SSE `complete` event.
 pub fn sendJsonMembers(allocator: std.mem.Allocator, conn: *Conn, members: []const u8, want_stream: bool) !void {
     if (want_stream) {
@@ -586,7 +591,7 @@ pub const StubCpuState = struct {
 
 /// Build heap-allocated stub config/tokenizer/chat_config for `modality`.
 /// Ownership transfers to the LoadedModel on a successful load (mirrors the
-/// ds4/llama stubs). `freeStubCpuState` frees them on the failure path.
+/// llama stubs). `freeStubCpuState` frees them on the failure path.
 pub fn buildStubCpuState(allocator: std.mem.Allocator, modality: Modality) !StubCpuState {
     const config = try allocator.create(model_mod.ModelConfig);
     errdefer allocator.destroy(config);
@@ -618,7 +623,7 @@ pub fn buildStubCpuState(allocator: std.mem.Allocator, modality: Modality) !Stub
         .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
         .bos_id = null,
         .eos_id = null,
-        .parsed_json = null,
+        .string_slab = null,
     };
     errdefer tok.deinit();
 

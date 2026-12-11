@@ -8,12 +8,15 @@
 //! When drafts keep failing to pay for their own forward, drafting is skipped with a probe backoff.
 const std = @import("std");
 
-/// t1 plus up to 15 drafts.
-pub const MAX_ROWS: u32 = 16;
-pub const MAX_DRAFTS: u32 = MAX_ROWS - 1;
+const spec_rounds = @import("../../../../sdk/spec/rounds.zig");
 
-/// Round ms by verify rows; index = rows, 0 unused.
-pub const Costs = [MAX_ROWS + 1]f32;
+pub const MAX_ROWS = spec_rounds.MAX_ROWS;
+pub const MAX_DRAFTS = spec_rounds.MAX_DRAFTS;
+pub const Costs = spec_rounds.Costs;
+pub const Choice = spec_rounds.Choice;
+pub const chooseRows = spec_rounds.chooseRows;
+pub const Calibration = spec_rounds.Calibration;
+pub const CopyStats = spec_rounds.CopyStats;
 
 /// GLM-5.3-Flash verify ladder on an M5 Ultra at 1k context (ms by rows, linear between).
 const LADDER = [_][2]f32{ .{ 1, 17.7 }, .{ 2, 25.5 }, .{ 3, 29.6 }, .{ 4, 33.6 }, .{ 5, 36.8 }, .{ 6, 42.4 }, .{ 7, 44.8 }, .{ 8, 47.9 }, .{ 9, 51.1 }, .{ 12, 60.5 }, .{ 16, 69.1 } };
@@ -40,97 +43,26 @@ pub fn priorCosts(plain_ms: f32) Costs {
 /// A plain round's ms when nothing has been measured yet.
 pub const PRIOR_PLAIN_MS: f32 = LADDER[0][1];
 
-pub const Choice = struct {
-    /// Rows to verify, t1 included (1 = a plain round).
-    rows: u32,
-    /// Expected tokens the round emits.
-    tokens: f32,
-    /// Verify cost of `rows`.
-    ms: f32,
-};
-
-/// A row count within this fraction of the best rate loses to the cheaper one: the model is not
-/// that exact, and a verify's cost is certain where its tokens are not.
-const ROW_TIE: f32 = 0.02;
-
-/// The row count with the best expected tokens per ms. `p[k]` is the probability that draft k is
-/// accepted given drafts 0..k-1 were; `costs` are the verify ms by rows.
-pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
-    const n: usize = @min(p.len, MAX_DRAFTS); // typed: a bare @min narrows to u4 and n + 2 overflows at 15
-    var tokens: [MAX_ROWS + 1]f32 = undefined;
-    tokens[1] = 1;
-    var alive: f32 = 1;
-    for (p[0..n], 0..) |pk, k| {
-        alive *= if (pk >= 0) @min(pk, 1) else 0; // a NaN is no acceptance
-        tokens[k + 2] = tokens[k + 1] + alive;
-    }
-    var best: f32 = 0;
-    for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
-    for (1..n + 2) |r| {
-        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) return .{ .rows = @intCast(r), .tokens = tokens[r], .ms = costs[r] };
-    }
-    return .{ .rows = 1, .tokens = 1, .ms = costs[1] };
-}
-
-/// Probability that a draft is accepted given its predecessors were, by the drafter's confidence in
-/// it: online bins over `-log10(1 - conf)` (the selector's shares crowd 0.9..1, where a linear axis has one
-/// bin), each pulled toward a logistic prior fitted on recorded rounds by a few pseudo-counts and forgetting
-/// its old rounds, so a change of content class re-calibrates in a few rounds.
-pub const Calibration = struct {
-    const BINS = 12;
-    const PER_UNIT: f32 = 4;
-    /// Pseudo-observations the prior is worth.
-    const PRIOR_WEIGHT: f32 = 3;
-    /// A bin forgets this share of its history per observation it takes.
-    const KEEP: f32 = 0.97;
-
-    hit: [BINS]f32 = @splat(0),
-    seen: [BINS]f32 = @splat(0),
-    /// The drafter's confidence is its own acceptance estimate (DSpark's confidence head), the prior the bins start
-    /// from; else the logistic fit.
-    head: bool = false,
-
-    /// 0 at a coin flip's confidence, 1 at 0.9, 2 at 0.99, capped at 3.
-    fn axis(conf: f32) f32 {
-        return -std.math.log10(@max(1 - std.math.clamp(conf, 0, 1), 1e-3));
-    }
-
-    fn bin(conf: f32) usize {
-        return @min(BINS - 1, @as(usize, @intFromFloat(axis(conf) * PER_UNIT)));
-    }
-
-    fn prior(self: *const Calibration, conf: f32) f32 {
-        if (self.head) return std.math.clamp(conf, 0, 1);
-        return 1 / (1 + @exp(-(-1.15 + 1.58 * axis(conf))));
-    }
-
-    pub fn probability(self: *const Calibration, conf: f32) f32 {
-        const b = bin(conf);
-        return (self.hit[b] + PRIOR_WEIGHT * self.prior(conf)) / (self.seen[b] + PRIOR_WEIGHT);
-    }
-
-    pub fn observe(self: *Calibration, conf: f32, accepted: bool) void {
-        const b = bin(conf);
-        self.hit[b] = self.hit[b] * KEEP + @as(f32, if (accepted) 1 else 0);
-        self.seen[b] = self.seen[b] * KEEP + 1;
-    }
-};
-
 /// What a plain round costs, learned from the plain rounds themselves and nothing else: slowly, and by at
-/// most a quarter per sample, so a stall or a foreign GPU job cannot pose as the machine's speed.
+/// most a quarter per sample, so a stall or a foreign GPU job cannot pose as the machine's speed. With
+/// `seed > 0` the first samples are taken whole, keeping the fastest, since a stall only reads slower.
 pub const PlainCost = struct {
     ms: f32 = PRIOR_PLAIN_MS,
-    /// Samples still taken whole, the least of them kept: a model the prior was not measured on (`unmeasured`).
+    /// Samples still taken whole, the least of them kept: a model the prior was not measured on (`seeded`).
     seed: u8 = 0,
+    /// Next seed sample replaces `ms` instead of `@min(ms, sample)`: `seeded` starts at a finite prior for
+    /// round-0 sizing, then replaces it on the first measured plain step even on a slower machine.
+    replace_prior: bool = false,
 
-    /// No prior: the request's first plain rounds are the cost.
-    pub const unmeasured: PlainCost = .{ .ms = std.math.inf(f32), .seed = 3 };
+    /// DSpark's: finite prior until measured, then learned from the first three plain rounds on this machine.
+    pub const seeded: PlainCost = .{ .ms = PRIOR_PLAIN_MS, .seed = 3, .replace_prior = true };
 
     pub fn sample(self: *PlainCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
         if (self.seed > 0) {
             self.seed -= 1;
-            self.ms = @min(self.ms, ms);
+            self.ms = if (self.replace_prior) ms else @min(self.ms, ms);
+            self.replace_prior = false;
             return;
         }
         const bounded = std.math.clamp(ms, self.ms * 0.8, self.ms * 1.25);
@@ -138,34 +70,12 @@ pub const PlainCost = struct {
     }
 };
 
-/// How often a copied continuation survives verify, by how far back it agreed with the context (under or
-/// over `STRONG`): the share of positions reached that were kept, forgetting old rounds.
-pub const CopyStats = struct {
-    pub const STRONG: u32 = 16;
-    const PRIOR = [2]f32{ 0.7, 0.9 };
-    const PRIOR_WEIGHT: f32 = 3;
-    const KEEP: f32 = 0.95;
-
-    hit: [2]f32 = .{ PRIOR[0] * PRIOR_WEIGHT, PRIOR[1] * PRIOR_WEIGHT },
-    tries: [2]f32 = .{ PRIOR_WEIGHT, PRIOR_WEIGHT },
-
-    fn class(suffix: u32) usize {
-        return @intFromBool(suffix >= STRONG);
-    }
-
-    pub fn probability(self: *const CopyStats, suffix: u32) f32 {
-        const c = class(suffix);
-        return self.hit[c] / self.tries[c];
-    }
-
-    /// A round that verified `drafts` copied tokens and kept `accepted` of them.
-    pub fn observe(self: *CopyStats, suffix: u32, drafts: u32, accepted: u32) void {
-        const c = class(suffix);
-        self.hit[c] = self.hit[c] * KEEP + @as(f32, @floatFromInt(accepted));
-        self.tries[c] = self.tries[c] * KEEP + @as(f32, @floatFromInt(@min(accepted + 1, drafts)));
-    }
-};
-
+/// Verify rows (t1 included) for a copy of up to `avail` drafts: each priced at this match's survival
+/// against the verify ladder scaled to `plain_ms`.
+pub fn copyRowsFor(copy: *const CopyStats, suffix: u32, avail: usize, plain_ms: f32) u32 {
+    const costs = priorCosts(plain_ms);
+    return spec_rounds.copyChoice(copy, suffix, avail, &costs).rows;
+}
 /// Whether this round drafts at all. Drafting costs a forward whether or not its rows are kept, so
 /// a stretch where it does not pay is skipped with a probe backoff: each probe that loses doubles
 /// the plain rounds before the next, a probe that wins clears the debt.
@@ -206,7 +116,7 @@ pub const Drafting = struct {
     /// A drafted round: `gain` = the ms of plain rounds its tokens would have cost, `took` = what it took. A stall (a
     /// kernel's first compile, a foreign GPU job) is not what a round costs, as for `PlainCost`.
     pub fn record(self: *Drafting, gain: f32, took: f32) void {
-        const wall = @min(took, STALL * if (self.wall > 0) self.wall else gain);
+        const wall = @min(took, STALL * if (self.wall > 0) self.wall else if (gain > 0) gain else PRIOR_PLAIN_MS);
         if (self.wall <= 0) {
             self.gain = gain;
             self.wall = wall;
@@ -221,6 +131,40 @@ pub const Drafting = struct {
             self.owed = self.period;
             self.period = @min(self.period * 2, MAX_PERIOD);
         }
+    }
+
+    /// A round another backoff decided (a DSpark group's) counted in this one's stats; its own debt is left as it was.
+    pub fn countFollowed(self: *Drafting, drafted: bool, probe: bool) void {
+        if (!drafted) self.skipped += 1 else if (probe) self.probes += 1;
+    }
+
+    /// Writes whether each slot stage-drafts this group round to `stage`: every eligible slot drafts on the same
+    /// rounds so the batched stage pass is paid once for all of them. `own[k]` is null for a slot without a policy,
+    /// which always drafts.
+    pub fn chooseGroup(self: *Drafting, own: []const ?*Drafting, eligible: []const bool, stage: []bool) void {
+        var consulted = false;
+        for (own, eligible) |d, e| consulted = consulted or (e and d != null);
+        const probes = self.probes;
+        const draft = !consulted or self.shouldDraft();
+        const probe = self.probes > probes;
+        for (own, eligible, stage) |d, e, *s| {
+            s.* = e and (d == null or draft);
+            if (e) if (d) |x| x.countFollowed(draft, probe);
+        }
+    }
+
+    /// Scores one DSpark group round on its totals: kept drafts across learning slots at the group's plain step per
+    /// token (`token_ms`) against the shared stage pass (`draft_ms`) plus verified draft rows (`row_ms` each).
+    pub fn recordGroup(self: *Drafting, own: []const ?*Drafting, learn: []const bool, rows: []const u32, accepted: []const u32, token_ms: f32, row_ms: f32, draft_ms: f32) void {
+        var kept: u32 = 0;
+        var bought: u32 = 0;
+        var taught = false;
+        for (own, learn, rows, accepted) |d, l, b, a| if (l) {
+            kept += a;
+            bought += b;
+            taught = taught or d != null;
+        };
+        if (taught) self.record(@as(f32, @floatFromInt(kept)) * token_ms, draft_ms + @as(f32, @floatFromInt(bought)) * row_ms);
     }
 };
 
@@ -263,7 +207,7 @@ pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts:
     var best: f32 = 0;
     for (n..r + 1) |rr| best = @max(best, tokens[rr] / costs[rr]);
     var chosen = n;
-    for (n..r + 1) |rr| if (tokens[rr] / costs[rr] >= best * (1 - ROW_TIE)) {
+    for (n..r + 1) |rr| if (tokens[rr] / costs[rr] >= best * (1 - spec_rounds.ROW_TIE)) {
         chosen = rr;
         break;
     };
@@ -417,35 +361,8 @@ test "chooseRows: within 2% of the best rate the cheaper verify wins" {
     try testing.expectEqual(@as(u32, 3), chooseRows(&[_]f32{ 0.5, 0.5 }, &costs).rows);
 }
 
-test "Calibration: no data answers the prior, then the data takes over, bin by bin" {
-    var c = Calibration{};
-    try approx(c.probability(0.9), 0.606);
-    try approx(c.probability(0.2), 0.269);
-    for (0..40) |_| c.observe(0.9, false);
-    try testing.expect(c.probability(0.9) < 0.3);
-    try approx(c.probability(0.2), 0.269);
-    // The bin is a confidence range: 0.88 shares 0.9's evidence.
-    try testing.expect(c.probability(0.88) < 0.3);
-}
-
-test "Calibration: an old regime fades" {
-    var c = Calibration{};
-    for (0..80) |_| c.observe(0.7, true);
-    try testing.expect(c.probability(0.7) > 0.9);
-    for (0..80) |_| c.observe(0.7, false);
-    try testing.expect(c.probability(0.7) < 0.2);
-}
-
 // A drafted round is judged by `record(gain, wall)`: the plain-round ms its tokens would have cost, against
 // the ms it took. Ten against ten is break-even.
-
-test "PlainCost: an unmeasured cost is the least of its first samples, then moves slowly" {
-    var c = PlainCost.unmeasured;
-    for ([_]f32{ 400, 9.9, 10.4 }) |ms| c.sample(ms);
-    try testing.expectEqual(@as(f32, 9.9), c.ms);
-    c.sample(400);
-    try testing.expect(c.ms > 9.9 and c.ms < 10.2);
-}
 
 test "PlainCost: a stall moves it little, a steady new speed is reached" {
     var c = PlainCost{};
@@ -457,6 +374,55 @@ test "PlainCost: a stall moves it little, a steady new speed is reached" {
     var slower = PlainCost{};
     for (0..80) |_| slower.sample(22.0);
     try testing.expect(slower.ms > 21.0 and slower.ms <= 22.0);
+}
+
+test "PlainCost: unseeded (DFlash) keeps the prior and walks from it, whatever the first samples read" {
+    var c = PlainCost{};
+    for (0..3) |_| c.sample(13.0);
+    try testing.expect(c.ms > 16.5 and c.ms < PRIOR_PLAIN_MS);
+    var slow = PlainCost{};
+    for (0..3) |_| slow.sample(120.0);
+    try testing.expect(slow.ms < 20.0);
+    var ref = PlainCost{};
+    var walked: f32 = PRIOR_PLAIN_MS;
+    for ([_]f32{ 400, 13.0, 13.5, 14.0 }) |ms| {
+        ref.sample(ms);
+        walked += 0.1 * (std.math.clamp(ms, walked * 0.8, walked * 1.25) - walked);
+        try approx(ref.ms, walked);
+    }
+}
+
+test "PlainCost.seeded (DSpark): the first samples replace the prior, the fastest of them kept" {
+    var c = PlainCost.seeded;
+    c.sample(13.0);
+    try approx(c.ms, 13.0);
+    c.sample(19.0); // a slow tick among the seeds
+    c.sample(12.2);
+    try approx(c.ms, 12.2);
+    c.sample(30.0); // seeded: back to the slow, bounded walk
+    try testing.expect(c.ms > 12.2 and c.ms < 12.6);
+    var stalled = PlainCost.seeded;
+    for ([_]f32{ 400, 13.0, 13.5 }) |ms| stalled.sample(ms);
+    try approx(stalled.ms, 13.0);
+}
+
+test "PlainCost.seeded (DSpark): a machine far slower than the prior is learned" {
+    var c = PlainCost.seeded;
+    for (0..80) |_| c.sample(120.0);
+    try approx(c.ms, 120.0);
+}
+
+test "copyRowsFor: the rows chooseRows picks for a flat survival, t1 alone when the match has failed" {
+    const c = CopyStats{};
+    const costs = priorCosts(17.7);
+    const p: [8]f32 = @splat(c.probability(20));
+    try testing.expectEqual(chooseRows(&p, &costs).rows, copyRowsFor(&c, 20, 8, 17.7));
+    try testing.expect(copyRowsFor(&c, 20, 8, 17.7) > 1);
+    try testing.expectEqual(@as(u32, 1), copyRowsFor(&c, 20, 0, 17.7));
+    var failing = CopyStats{};
+    for (0..40) |_| failing.observe(20, 8, 0);
+    try testing.expectEqual(@as(u32, 1), copyRowsFor(&failing, 20, 8, 17.7));
+    try testing.expectEqual(copyRowsFor(&c, 20, MAX_DRAFTS, 17.7), copyRowsFor(&c, 20, 100, 17.7));
 }
 
 test "CopyStats: a strong match starts trusted, and misses teach it otherwise" {
@@ -615,11 +581,102 @@ test "GroupCost: rows and states cost more, and a slower machine's rounds scale 
     try testing.expect(cost.scale <= 2.5);
 }
 
-test "Calibration: a head prior reads the drafter's confidence as its acceptance until verifies say otherwise" {
-    var head: Calibration = .{ .head = true };
-    const fitted: Calibration = .{};
-    try testing.expectApproxEqAbs(@as(f32, 0.93), head.probability(0.93), 1e-4);
-    try testing.expect(fitted.probability(0.93) < 0.7);
-    for (0..60) |_| head.observe(0.93, false);
-    try testing.expect(head.probability(0.93) < 0.2);
+const WARM: f32 = 10;
+
+fn simulateGroup(group: *Drafting, own: *[4]Drafting, ticks: usize, rows: u32, kept: u32) [4]u32 {
+    const cost: GroupCost = .{};
+    const token_ms = cost.ms(4, 4) / 4;
+    var ptrs: [4]?*Drafting = undefined;
+    for (own, &ptrs) |*d, *p| p.* = d;
+    const eligible: [4]bool = @splat(true);
+    var drafted: [4]u32 = @splat(0);
+    for (0..ticks) |_| {
+        var stage: [4]bool = undefined;
+        group.chooseGroup(&ptrs, &eligible, &stage);
+        var b: [4]u32 = @splat(0);
+        var a: [4]u32 = @splat(0);
+        for (stage, &b, &a, &drafted) |s, *bk, *ak, *dk| if (s) {
+            bk.* = rows;
+            ak.* = kept;
+            dk.* += 1;
+        };
+        group.recordGroup(&ptrs, &stage, &b, &a, token_ms, cost.rowMs(), 8);
+    }
+    return drafted;
 }
+
+test "dspark group backoff: four staggered slots keeping their drafts draft every round together" {
+    var own: [4]Drafting = undefined;
+    for (&own, 0..) |*d, k| d.* = .{ .owed = @intCast(k), .period = 4 };
+    var group: Drafting = .{};
+    try testing.expectEqual([4]u32{ 64, 64, 64, 64 }, simulateGroup(&group, &own, 64, 4, 3));
+    try testing.expect(group.period <= 2 and group.owed == 0);
+    for (own, 0..) |d, k| try testing.expect(d.owed == k and d.period == 4);
+}
+
+test "dspark group backoff: a group whose drafts buy no row, or keep too few, backs off to the longest wait" {
+    var own: [4]Drafting = @splat(.{});
+    var group: Drafting = .{ .gain = WARM, .wall = WARM };
+    for (simulateGroup(&group, &own, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
+    for (own) |d| try testing.expect(d.skipped == group.skipped and d.probes == group.probes and d.skipped > 150);
+    var poor: Drafting = .{ .gain = WARM, .wall = WARM };
+    for (simulateGroup(&poor, &own, 200, 4, 1)) |n| try testing.expect(n <= 20);
+    try testing.expectEqual(Drafting.MAX_PERIOD, poor.period);
+}
+
+test "dspark group backoff: a slot bought no row adds no loss to the group's round and leaves slot debt untouched" {
+    var group: Drafting = .{};
+    var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
+    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
+    const stage = [_]bool{ true, true };
+    group.recordGroup(&ptrs, &stage, &.{ 2, 0 }, &.{ 2, 0 }, 10, 4, 6);
+    try testing.expectApproxEqAbs(@as(f32, 20), group.gain, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 14), group.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 0), group.owed);
+    try testing.expect(own[0].wall == WARM and own[1].wall == WARM);
+}
+
+test "dspark group backoff: a full verify leaving no learning slots records nothing" {
+    var group: Drafting = .{};
+    var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
+    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
+    group.recordGroup(&ptrs, &[_]bool{ false, false }, &.{ 0, 0 }, &.{ 0, 0 }, 10, 4, 6);
+    try testing.expect(group.wall == 0 and group.gain == 0 and group.owed == 0);
+}
+
+test "dspark group backoff: one decision for every eligible slot, counted in each one's stats; a slot without a policy always drafts" {
+    var group: Drafting = .{ .owed = 1 };
+    var own: [3]Drafting = @splat(.{});
+    const ptrs = [_]?*Drafting{ &own[0], null, &own[1], &own[2] };
+    const eligible = [_]bool{ true, true, true, false };
+    var stage: [4]bool = undefined;
+    group.chooseGroup(&ptrs, &eligible, &stage);
+    try testing.expectEqual([4]bool{ false, true, false, false }, stage);
+    try testing.expect(own[0].skipped == 1 and own[1].skipped == 1 and own[2].skipped == 0);
+    group.chooseGroup(&ptrs, &eligible, &stage);
+    try testing.expectEqual([4]bool{ true, true, true, false }, stage);
+    try testing.expect(group.probes == 1 and own[0].probes == 1 and own[1].probes == 1 and own[2].probes == 0);
+    group.owed = 2;
+    group.chooseGroup(&ptrs, &[_]bool{ false, true, false, false }, &stage);
+    try testing.expectEqual([4]bool{ false, true, false, false }, stage);
+    try testing.expectEqual(@as(u32, 2), group.owed);
+}
+
+test "dspark group backoff: cold start keeping zero drafts on round 0 backs off immediately" {
+    var d: Drafting = .{};
+    d.record(0, 8);
+    try testing.expectApproxEqAbs(@as(f32, 8), d.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 1), d.owed);
+    try testing.expectEqual(@as(u32, 2), d.period);
+
+    var own_g: [4]Drafting = @splat(.{});
+    var group: Drafting = .{};
+    for (simulateGroup(&group, &own_g, 200, 0, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
+
+    var zero_accept: Drafting = .{};
+    for (simulateGroup(&zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
+}
+
