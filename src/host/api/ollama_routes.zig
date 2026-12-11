@@ -170,33 +170,62 @@ fn handleOllamaTags(allocator: std.mem.Allocator, stream: *Conn, ps_only: bool) 
         try sendOllamaError(allocator, stream, "503 Service Unavailable", "registry not ready");
         return;
     };
-    var body: []u8 = undefined;
+    var tags = std.ArrayList(ollama_mod.TagEntry).empty;
+    defer tags.deinit(allocator);
+    var ps = std.ArrayList(ollama_mod.PsEntry).empty;
+    defer ps.deinit(allocator);
+    var owned_aliases = std.ArrayList([]const u8).empty;
+    defer {
+        for (owned_aliases.items) |a| allocator.free(a);
+        owned_aliases.deinit(allocator);
+    }
+    var alias_buf: [std.fs.max_path_bytes]u8 = undefined;
     {
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
-        if (ps_only) {
-            var entries = std.ArrayList(ollama_mod.PsEntry).empty;
-            defer entries.deinit(allocator);
-            var it = registry.entries.valueIterator();
-            while (it.next()) |ep| {
-                const e = ep.*;
+        var it = registry.entries.valueIterator();
+        while (it.next()) |ep| {
+            const e = ep.*;
+            if (ps_only) {
                 if (e.state != .ready) continue;
-                try entries.append(allocator, .{
-                    .tag = ollamaTagEntryOf(stream.io, e),
-                    .resident_bytes = e.bytes_resident,
-                });
+                var tag = ollamaTagEntryOf(stream.io, e);
+                if (request_model.g_model_aliases.aliasForPath(stream.io, .{ .path = e.path, .real = e.real_path }, &alias_buf)) |alias| {
+                    const dup = try allocator.dupe(u8, alias);
+                    try owned_aliases.append(allocator, dup);
+                    tag.alias = dup;
+                }
+                try ps.append(allocator, .{ .tag = tag, .resident_bytes = e.bytes_resident });
+            } else {
+                var tag = ollamaTagEntryOf(stream.io, e);
+                if (request_model.g_model_aliases.aliasForPath(stream.io, .{ .path = e.path, .real = e.real_path }, &alias_buf)) |alias| {
+                    const dup = try allocator.dupe(u8, alias);
+                    try owned_aliases.append(allocator, dup);
+                    tag.alias = dup;
+                }
+                try tags.append(allocator, tag);
             }
-            body = try ollama_mod.renderPsJson(allocator, entries.items);
-        } else {
-            var entries = std.ArrayList(ollama_mod.TagEntry).empty;
-            defer entries.deinit(allocator);
-            var it = registry.entries.valueIterator();
-            while (it.next()) |ep| {
-                try entries.append(allocator, ollamaTagEntryOf(stream.io, ep.*));
-            }
-            body = try ollama_mod.renderTagsJson(allocator, entries.items);
         }
     }
+    // A configured alias whose model is not registered still rides /api/tags so
+    // Ollama clients can see it without a load; the alias has no registry row.
+    if (!ps_only) {
+        const configured = try request_model.g_model_aliases.configuredAliases(stream.io, allocator);
+        defer {
+            for (configured) |*e| e.deinit(allocator);
+            allocator.free(configured);
+        }
+        for (configured) |e| {
+            const id = try allocator.dupe(u8, e.alias);
+            const alias = try allocator.dupe(u8, e.alias);
+            try owned_aliases.append(allocator, id);
+            try owned_aliases.append(allocator, alias);
+            try tags.append(allocator, .{ .id = id, .alias = alias });
+        }
+    }
+    const body = if (ps_only)
+        try ollama_mod.renderPsJson(allocator, ps.items)
+    else
+        try ollama_mod.renderTagsJson(allocator, tags.items);
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
